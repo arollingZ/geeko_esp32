@@ -1,18 +1,48 @@
-# geeko_esp32 — ESP32-S3M-N16R8 功能演示
+# geeko_esp32 — 通用语音终端
 
-基于 **ESP32-S3M-N16R8**（16MB Flash / 8MB PSRAM）与 **ESP-IDF v6.1.0** 的功能演示工程。
+基于 **ESP32-S3M-N16R8**（16MB Flash / 8MB PSRAM）与 **ESP-IDF v6.1.0** 的语音终端。
+
+## 定位
+
+**设备端只负责「采集声音」和「播放声音」，具体做什么处理由服务端决定。**
+
+用户长按说话 → 设备把 PCM 传给服务端 → 服务端按当前模式处理
+（翻译 / AI 聊天 / 将来更多）→ 回文本上屏 + 回音频播放。
+
+这个划分的好处：新增一种功能模式时，**设备端只需要在枚举里加一项、
+名字表里加一行**，主流程一行都不用改；实际处理逻辑全在服务端。
 
 功能清单与验收要求见 [`readme.txt`](readme.txt)，当前进度：
 
 | 序号 | 功能 | 状态 |
 | ---- | ---- | ---- |
 | 1 | TF 卡数据读写 + 读写准确性验证 | ⏸ 暂时屏蔽（`APP_ENABLE_TF_CARD=0`，待 TF 卡到位后改回 1） |
-| 2 | WiFi 配网（Web 配网，凭据存 TF 卡/NVS） | ✅ 已完成 |
+| 2 | WiFi 配网（Web 配网，凭据存 NVS） | ✅ 已完成 |
 | 3 | LED 指示灯（IO1，指示网络状态） | ✅ 已完成 |
-| 4 | LCD 显示（ST7789 80x160） | ✅ 已完成（时间 + 热点名，20fps） |
+| 4 | LCD 显示（ST7789 160x80） | ✅ 已完成（模式 + 音量 + 连接状态 + 状态栏，20fps） |
+| 5 | 音频输出（ES8388 + I2S 全双工） | ✅ 已完成 |
+| 6 | 录音 + 降噪 + 本地回放 | ✅ 已完成 |
+| 7 | 音量按键（IO48 / IO47，NVS 持久化） | ✅ 已完成 |
+| 8 | BOOT 按键（长按录音 / 短按切模式） | ✅ 已完成 |
+| 9 | Opus 编解码（16kHz，含验证工具） | ✅ 已完成（验证默认关闭） |
+| 10 | 语音网关客户端（WebSocket） | ✅ 已完成 |
+| 11 | 工作模式切换（翻译 / AI 聊天） | ✅ 已完成 |
 
 功能开关集中在 `main/feature_config.h`，宏为 0 时对应功能被条件编译屏蔽，
 对外接口保留桩实现，调用方无需修改。
+
+> ⚠️ 诊断类开关（`*_VERIFY_*`、`*_SELFTEST_*`、`*_DIAG_*`）**默认必须为 0**。
+> 2026-12-13 曾因 `OPUS_VERIFY_ON_RECORD=1` 导致"每次录完音设备重启"——
+> 它在录音停止路径里同步跑编解码自检，耗时远超看门狗阈值。
+
+## 交互方式
+
+| 操作 | 行为 |
+| ---- | ---- |
+| **长按 BOOT**（≥300ms，按住即开始录） | 录音 → 松开后上传 → 播放服务端返回的音频 |
+| **短按 BOOT** | 循环切换工作模式（`TRANSLATE` ↔ `AI CHAT`） |
+| **按 VOL_UP（IO48）** | 音量 +3dB，按住 500ms 后每 200ms 连发 |
+| **按 VOL_DN（IO47）** | 音量 -3dB，同上 |
 
 ## 目录结构
 
@@ -20,17 +50,31 @@
 geeko_esp32/
 ├── CMakeLists.txt          # 工程入口
 ├── sdkconfig.defaults      # 默认配置：esp32s3 / 16MB Flash / FatFS 长文件名
+├── components/             # esp_audio_codec（预编译 libopus）
 ├── tools/                  # PC 端开发脚本（不参与固件构建）
 └── main/
     ├── CMakeLists.txt
-    ├── feature_config.h    # 功能开关宏（TF 卡 / WiFi / LED / LCD / 刷屏测试）
-    ├── main.c              # app_main：1s 主循环非阻塞调度各功能
-    ├── tf_card.c/.h        # TF 卡驱动：SPI 挂载、读写校验（当前屏蔽，桩实现）
-    ├── wifi_mgr.c/.h       # WiFi 管理：SoftAP Web 配网、断线重连、外网验证
-    ├── led_status.c/.h     # LED 状态指示：按网络状态闪烁（IO1）
-    ├── lcd_st7789.c/.h     # LCD 底层：ST7789 初始化、填色、flush
-    ├── lcd_ui.c/.h         # LCD 界面：东八区时间 + 热点名，20fps
-    └── font8x16.c/.h       # 8x16 ASCII 点阵字库（Pillow/FreeType 生成）
+    ├── feature_config.h    # 所有功能开关与参数
+    ├── main.c              # app_main：初始化各功能 + 1s 主循环
+    ├── tf_card.c/.h        # TF 卡驱动（当前屏蔽，桩实现）
+    ├── wifi_mgr.c/.h       # WiFi：SoftAP Web 配网、断线重连、外网验证
+    ├── led_status.c/.h     # LED 状态指示（IO1）
+    ├── lcd_st7789.c/.h     # LCD 底层：ST7789 初始化、通道修正、刷屏
+    ├── lcd_ui.c/.h         # LCD 界面：模式 + 音量 + 连接状态 + 状态栏
+    ├── font8x16.c/.h       # 8x16 ASCII 点阵字库
+    ├── codec_bus.c/.h      # I2C 控制总线（SDA=IO4 / SCL=IO5）
+    ├── es8388.c/.h         # ES8388 编解码器驱动（自写，含软复位）
+    ├── es8388_diag.c/.h    # 开机寄存器 dump 与读写回环诊断
+    ├── audio_i2s.c/.h      # I2S 全双工：24kHz/16bit/立体声，MCLK=6.144MHz
+    ├── audio_test.c        # 440Hz 单音测试（默认关闭）
+    ├── recorder.c/.h       # 录音 / 降噪 / 回放（PSRAM 缓冲）
+    ├── resampler.c/.h      # 多相 FIR 重采样 24k→16k（供 Opus）
+    ├── opus_pipeline.c/.h  # Opus 编解码与验证工具
+    ├── button.c/.h         # BOOT 按键：长按/短按识别
+    ├── volume.c/.h         # 音量按键 + NVS 持久化
+    ├── mode.c/.h           # 工作模式管理（枚举 + 循环切换）
+    ├── ws_protocol.c/.h    # WebSocket 协议：手写 JSON + 帧构造
+    └── ws_client.c/.h      # WebSocket 客户端：连接、上传、接收、播放
 ```
 
 `tools/` 下是开发期用的 PC 端脚本，不参与固件构建：
@@ -40,7 +84,7 @@ geeko_esp32/
 | `ttf2font_pillow.py` | **推荐**：用 Pillow/FreeType（带 hinting）生成 `main/font8x16.c` |
 | `ttf2font.py` | 无依赖回退版：纯标准库几何栅格化，效果略差 |
 | `compare_fonts.py` | 并排对比两版字库并统计像素差异，纯文本输出 |
-| `preview_ui.py` | 解析生成的 C 字库，用 ASCII art 预览两行文字的实际排版 |
+| `preview_ui.py` | 解析生成的 C 字库，用 ASCII art 预览排版 |
 
 ## 功能一：TF 卡读写与准确性验证
 
@@ -200,7 +244,7 @@ I (492) APP: TF card is ready for use at /sdcard
 - `APP_ENABLE_LED=0` 时整体条件编译屏蔽（接口返回 `ESP_ERR_NOT_SUPPORTED`）；
   `APP_ENABLE_WIFI=0` 时 LED 仅初始化并保持熄灭（没有网络状态可指示）。
 
-## 功能四：LCD 显示（ST7789 80x160）
+## 功能四：LCD 显示（ST7789 160x80 横屏）
 
 实现于 `lcd_st7789.c`，驱动直接用 **IDF v6.1 内置的 `esp_lcd_panel_st7789`**
 （`esp_lcd` 组件），不手写初始化序列。
@@ -240,7 +284,7 @@ I (492) APP: TF card is ready for use at /sdcard
 
 ```c
 #define APP_LCD_COLOR_TEST   1   // 逐色刷屏测试（每 3s 换一色）
-#define APP_LCD_COLOR_TEST   0   // 正常运行显示界面（时间 + 热点名）—— 当前默认
+#define APP_LCD_COLOR_TEST   0   // 正常运行显示界面（模式 + 音量 + 连接状态）—— 当前默认
 ```
 
 设为 1 时，`lcd_init()` 内部创建 `lcd_sweep` 任务，每 **3 秒**整屏换一种颜色循环，
@@ -258,23 +302,57 @@ I (492) APP: TF card is ready for use at /sdcard
 `APP_LCD_COLOR_TEST = 0` 时，`lcd_ui_init()` 启动界面任务，**每 50ms（20fps）**刷新一次：
 
 ```
-                2026-11-04 16:13:26
-                   MyHomeWiFi
+TRANSLATE  ▮▮▮▮▮▯  ■              ← 第一行
+        正在翻译，请稍候              ← 第二行（居中）
 ```
 
 | 行 | 内容 | 说明 |
 | -- | ---- | ---- |
-| 第一行 | `年-月-日 时:分:秒` | **东八区（CST-8）**，通过 SNTP 自动对时 |
-| 第二行 | 当前连接的 WiFi 热点名 | 未配网时显示 `no wifi config`；超过 20 列截断加 `..` |
+| 第一行左 | 当前模式名 | `TRANSLATE` / `AI CHAT`，左对齐固定从 x=0 开始 |
+| 第一行中 | 音量条 | 6 格竖条，青点亮、暗灰未亮（x=74..103） |
+| 第一行右 | 连接状态灯 | **绿实心 = 已连接，红空心 = 未连接**（12×12，x=104..116） |
+| 第二行 | 状态 / 识别文本 / 译文 | 居中，颜色随状态变化（见下表） |
 
-时间来源是 **SNTP**（`ntp.aliyun.com`，时区 `CST-8`）。上电时 WiFi 往往还没连上，
-首次同步必然失败，所以未对时期间任务每 1.5s 重新发起一次同步（最多重试 10 分钟），
-对时成功前第一行显示 `NTP syncing...`，成功后不再变化。
+**为什么第一行不再显示时间**：设备定位是「通用语音采集/播放工具」，
+用户更关心"现在什么模式、连上没有、音量多大"，时间对这类设备没有操作价值。
+
+**状态灯为什么用颜色 + 形状双编码**：纯靠红绿区分对色觉障碍用户不友好，
+所以加了「实心/空心」的形状差异，两种线索独立可辨。
+
+第二行颜色语义：
+
+| 状态 | 颜色 | 内容示例 |
+| ---- | ---- | -------- |
+| 空闲 | 青 | 当前连接的 SSID |
+| 录音中 | 红 | `REC 00:12` |
+| 上传中 | 黄 | `SENDING...` |
+| 等待结果 | 黄 | `THINKING...` |
+| 播放中 | 绿 | `PLAY 3s left` |
+| 出错 | 红 | `NO WIFI` / `ASR: no speech` |
 
 **字体是 8×16 ASCII 点阵**（95 个字符，1520 字节），每行 20 个字符（160 / 8）。
-当前字库由 `tools/ttf2font_pillow.py` 从 **Noto Sans SC 14px**（字重 Regular）生成，
-走 Pillow/FreeType 的**单色 + hinting** 路径。注意 **不支持中文**：含中文的 SSID
-会显示成 `?`（字库只覆盖 ASCII 32..126）。需要中文可以扩展字库，见文末说明。
+当前字库由 `tools/ttf2font_pillow.py` 从 **Noto Sans SC 14px**（字重 Regular）生成。
+注意 **不支持中文**：服务端返回的中文会显示成 `?`（字库只覆盖 ASCII 32..126）。
+需要中文得另做 16×16 点阵，见文末说明。
+
+### 颜色通道修正（重要）
+
+**这块 ST7789 面板的绿色和蓝色通道是反的**：画 `0x07E0`（绿）显示成蓝，
+画 `0x001F`（蓝）显示成绿，红色正常。表现为「该显示绿色的地方显示蓝色」。
+
+> 曾经的表现：连接状态灯该绿的时候看着不对，一度被判断为"灯永远是红的"。
+
+几件事需要知道：
+
+1. **改 `panel_cfg.rgb_ele_order`（BGR ↔ RGB）无效**。该字段在当前 `esp_lcd`
+   版本下只影响初始化时下发的 MADCTL 命令，不改变内存中 RGB565 位段的解释方式。
+   **不要再往这个方向试。**
+2. 现行修法：`lcd_st7789.c` 的 **`LCD_SWAP_GB = 1`**，在 `lcd_flush()` 送屏前
+   逐像素交换 G/B 位段（G 6 位 → B 5 位右移 1 位，B 5 位 → G 6 位左移 1 位）。
+   每帧 12800 像素约 0.1~0.2ms，相对 20fps 可忽略。用独立中转缓冲 `s_swap_buf`（25KB）。
+3. **诊断工具 `UI_COLOR_REF`**（`lcd_ui.c`，默认 0）：改成 1 则开机先全屏显示
+   「左红 中绿 右蓝」三竖条 4 秒。换屏或改显示配置后颜色异常时，打开它
+   一次就能确认通道映射——比「画几个小色块再口述」可靠得多。
 
 ### 抗撕裂（tearing）
 
@@ -367,6 +445,195 @@ python tools/compare_fonts.py main/font8x16.c 其他字库.c 0123456789   # 逐�
 > 且中文字形无法塞进 8×16 网格，一般要单独做 16×16 字库并按 UTF-8 解码查表。
 > Noto Sans SC 已包含完整中文字形，是将来做中文点阵的现成来源。
 
+## 功能五：音频通路（ES8388 + I2S）
+
+### 构成
+
+| 文件 | 职责 |
+| ---- | ---- |
+| `codec_bus.c` | I2C 控制总线（SDA=IO4 / SCL=IO5），扫描到 ES8388 @ `0x10` |
+| `es8388.c` | ES8388 寄存器驱动（**自写**，不是 esp_codec_dev），含软复位流程 |
+| `audio_i2s.c` | I2S 全双工（TX+RX 同端口，共享 BCLK/WS） |
+
+参数：**24kHz / 16bit / 立体声**，ESP32 作主机、codec 作从机，MCLK = 6.144MHz。
+
+### 几个必须知道的点
+
+- **ES8388 没有硬件复位脚**。换固件会残留上一次的配置（曾残留 xiaozhi 的配置），
+  所以每次 `init` 都先软复位。软复位位不自清零，写 `0x80` 后必须写回 `0x06`。
+- **R19 bit2 是 DAC 静音位**，复位默认带静音，必须显式清掉。
+- **R0 要写 `0x16` 而不是 `0x12`**：bit2 `EnRef`（参考电压使能）必须为 1，
+  否则"寄存器全对、时钟全对、一点声音都没有"。
+- **功放 SPK_EN = IO42，低电平使能**（`readme.txt` 原先写错，已改正）。
+- **所有 I2C 寄存器配置必须在 `i2s_channel_enable()` 之前完成**。
+  I2S 时钟一旦跑起来，I2C 访问会持续 timeout。
+- **ADC/DAC 共用一对 LRCK**，录音与回放必须同采样率（全程 24k 是硬约束）。
+
+### I2S DMA 缓冲的演进
+
+| 版本 | 大小 | 解决什么问题 |
+| ---- | ---- | ---- |
+| 最初 | 5×240（50ms） | — |
+| 2026-11-10 | 8×320（106ms） | 录音回放的规律性「哒哒」声（WiFi beacon 突发抢占缓存） |
+| 2026-12-13 | **16×512（341ms）** | 服务器音频播放断续（WiFi 重传/漫游时 DMA 断供，`auto_clear` 填静音） |
+
+代价：内部 RAM 约多 32KB/方向；播放首包延迟 106 → 341ms。
+对「说话 → 等结果 → 播报」这个流程无感（前面 ASR+MT+TTS 本就要 1~2 秒）。
+
+## 功能六：录音与降噪
+
+实现于 `recorder.c`。缓冲优先放 **PSRAM**（60 秒），拿不到时降级到内部 RAM（4 秒）。
+录音存**单声道 16bit**，立体声降混用 `(L+R)/2`；回放时再复制成左右。
+
+### 降噪链路（顺序不能乱）
+
+```
+ADC（PGA +24dB，R9=0x88）
+  → 高通 100Hz
+  → 低通 7kHz
+  → 软向下扩展噪声门（前瞻 12ms / 保持 200ms / ratio 3）
+  → 峰值归一化 −3dBFS
+  → 存入缓冲
+```
+
+**根因排查记录**：录音回放杂音大的真正原因是 **WiFi 射频耦合**，不是麦克风或电源。
+A/B 实测：射频关时 floor −73 dBFS，射频开时 −52 dBFS 且每约 1 秒一次
+−40~−30 dBFS 的爆发。所以 WiFi 侧也做了调整（`APP_WIFI_TX_POWER_QDBM=40`、
+`APP_WIFI_AP_BEACON_TU=1000`）。**部署到远距离时要把 TX 功率调回 60/80**，否则可能掉线。
+
+**噪声门必须带前瞻、且用向下扩展而非硬开关**，否则字头（尤其"1/2/3"）会被切断。
+增益平滑要非对称：开 2ms / 关 30ms。
+
+录音/空闲时关功放（防正反馈），只在播放期间打开。
+
+## 功能七：音量按键
+
+| 引脚 | 用途 |
+| ---- | ---- |
+| IO48 | VOL_UP1 |
+| IO47 | VOL_DN1 |
+| IO0 | BOOT（录音 / 切模式） |
+
+三个键都**低电平有效 + 内部上拉**。`volume.c` 起独立任务 10ms 轮询：
+按下立刻跳一档（3dB），按住 500ms 后每 200ms 连发。范围 −60~0 dB。
+NVS 持久化（namespace `geeko_vol` / key `level_db`），默认 −18dB。
+
+### ⚠️ 音量只能调一级，否则会"完全没声音"
+
+旧实现同时下调**数字音量**（`0x1A`/`0x1B`）和**模拟输出音量**（`0x2E~0x31`）。
+两者是**相乘**关系，实际衰减约为标称值的 1.5 倍：
+
+| 设定 | 实际衰减 |
+| ---- | -------- |
+| −6 dB | −12 dB |
+| −18 dB | −36 dB |
+| −30 dB | −60 dB（模拟级已到底） |
+| **−60 dB** | **−90 dB ≈ 完全静音** |
+
+**现行策略：只改数字音量，模拟输出固定 `0x1E`（0dB）**，标称 dB 即真实衰减。
+
+另外 `es8388_config_playback()` 会把音量寄存器硬写回 0dB，所以 `audio_init()`
+里必须在 `set_mic_pga` 之后、`i2s_channel_enable` 之前重新应用 `volume_get_db()`。
+
+NVS 中低于 `VOL_MIN_AUDIBLE_DB`（−40）的旧值会在开机时自动重置为默认值
+（这是旧 bug 留下的脏数据）。
+
+## 功能八：BOOT 按键
+
+`button.c`，10ms 轮询（非中断），BOOT = IO0，低有效。
+
+| 操作 | 判定 | 行为 |
+| ---- | ---- | ---- |
+| 长按 | 按住 ≥300ms | **达到阈值那一刻**就上报 `LONG_START`（立刻开始录音，不等松开） |
+| 松开 | 已上报过 LONG_START | 上报 `LONG_END`，停止录音并上传 |
+| 短按 | 松开时未满 300ms | 上报 `SHORT_PRESS` → **切换工作模式** |
+
+> 2026-12-13 变更：短按从「本地回放上一段录音」改为「切换模式」。
+> 设备定位改成通用采集/播放工具后，本地回放意义不大，而切模式是高频操作。
+
+**注意 IO0 是 strapping 脚**：按住 BOOT 上电会进下载模式，这是硬件行为，软件无法规避。
+
+## 功能九：Opus 编解码
+
+实现于 `resampler.c` + `opus_pipeline.c`，依赖 `components/esp_audio_codec`
+的预编译 libopus（esp32s3 版本，从 xiaozhi 工程复制而来）。
+
+- 录音仍是 24kHz（ES8388 共 LRCK 不能只改一边），用**多相 FIR** 重采样到 16kHz
+- 编码参数：16kHz / 单声道 / 24kbps / CBR / complexity 5
+- 重采样器是 97 抽头 Kaiser 窗（beta 7），群延迟已补偿，输出与输入采样对齐
+
+### ⚠️ `OPUS_VERIFY_ON_RECORD` 必须为 0
+
+这个开关会在 `do_record_stop()` 里**同步**执行
+重采样 → 编码 → 打印十六进制 → 解码 → 比对，10 秒录音要跑数百毫秒到数秒，
+**远超任务看门狗阈值**。
+
+2026-12-13 曾因它默认为 1，表现是「每次录完音设备就重启」，且两种模式都一样
+（因为这是录音停止的公共路径）。而且它与 WS 上传共用同一份录音缓冲，
+即使不重启结果也不可信。
+
+**做 Opus 自检时单独烧一版，验证完立刻改回 0。**
+
+## 功能十：语音网关客户端
+
+`ws_protocol.c` + `ws_client.c`，单任务实现 TCP + 握手 + 帧收发。
+
+### 协议要点
+
+| 帧 | 内容 |
+| -- | ---- |
+| 文本 | `{"t":"hello","ver":1,"dev":"esp32-geeko","au":{...}}` |
+| 文本 | `{"t":"utt_start","id":7,"mode":"translate","from":"auto","to":"en"}` |
+| 二进制 | 多个 PCM 帧，每帧 960 字节（24kHz/单声道/16bit/20ms） |
+| 文本 | `{"t":"utt_end","id":7}` |
+
+**`mode` 字段是架构核心**——它告诉服务端这一轮要做什么处理。
+完整协议见服务端 [`geeko_server/README.md`](../geeko_server/README.md)。
+
+### 手写 JSON 而非 cJSON
+
+服务端特意把协议设计成"扁平、只一层嵌套、键名短"，手写解析比引入 cJSON
+省约 10KB flash。**只适用于这种受控格式**，不要拿它解析任意 JSON。
+
+### 踩过的坑
+
+- **mbedTLS 4.x 没有 `mbedtls/sha1.h`**，用 `sha/sha_core.h` 的
+  `esp_sha(SHA1, ...)`（硬件引擎）。
+- **上传缓冲 480KB 必须放 PSRAM**，否则 `dram0_0_seg` 溢出。
+- **上传不要按 20ms 一帧限速**。这是"先录完再发"的场景，限速等于"说 8 秒就传 8 秒"。
+  全速发送下 48KB/s 对 WiFi 只是零头，8 秒录音不到 300ms 传完。
+- **接收路径不能把"慢"当成"断"**。`recv_all()` 遇 `EAGAIN` 直接返回 false 会导致
+  频繁误判断线（帧头分片到达、960 字节音频在公网 50ms 传不完都会触发）。
+  已改为 `recv_exact()`：超时窗口内重试（帧头/mask 200ms、帧体 500ms）。
+- **服务端下发单声道 PCM，设备 I2S 是立体声**，必须逐帧复制成左右声道。
+  直接 `audio_write()` 会让**播放速度和音调都翻倍**（听起来像尖锐急促的滴滴声）。
+- **等待结果的超时必须是 idle 超时，不能是总时长超时**（2026-12-13 修）。
+  原来是"整轮固定 15 秒"，聊天模式回复长，一到 15 秒就关功放，
+  表现是「AI 说到一半突然停了」。现在只要还在持续收数据就不断续期。
+- **服务端 uvicorn 默认 `ws_ping_interval=20s`**，设备必须及时回 pong。
+
+## 功能十一：工作模式
+
+`mode.c` 只管一件事：**当前是哪个模式**。名字与协议字符串都在
+`ws_protocol.c` 的 `k_modes[]` 表里。
+
+```c
+typedef enum {
+    WS_MODE_TRANSLATE = 0,   /* 翻译：识别 -> 翻译 -> 合成 */
+    WS_MODE_CHAT,            /* AI 聊天：识别 -> 对话 -> 合成 */
+    WS_MODE_COUNT,
+} ws_mode_t;
+```
+
+### 新增一个模式的完整清单
+
+1. **设备端** `ws_protocol.h` 的 `ws_mode_t` 加一项
+2. **设备端** `ws_protocol.c` 的 `k_modes[]` 加一行（协议名 + 屏幕显示名）
+3. **服务端** `protocol.py` 的 `ServiceMode` 加一项
+4. **服务端** `orchestrator.py` 写一个 handler 并注册进 `_HANDLERS`
+
+设备端其余代码（按键、UI、上传、播放）**一行都不用改**。
+
 ## 编译与烧录
 
 ```bash
@@ -375,7 +642,8 @@ cd <你的 esp-idf 目录>
 git submodule update --init --recursive
 
 # 1) 激活 IDF 环境
-#    Windows PowerShell:  .\export.ps1
+#    Windows（EIM 安装）: 双击桌面的 IDF_v6.1_Powershell.lnk
+#    Windows（标准安装）: .\export.ps1
 #    Linux/macOS:         . ./export.sh
 
 # 2) 编译
@@ -384,8 +652,20 @@ idf.py set-target esp32s3     # 仅首次；sdkconfig.defaults 已指定 esp32s3
 idf.py build
 
 # 3) 烧录并查看日志
-idf.py -p COMx flash monitor
+idf.py -p COM5 flash monitor
 ```
+
+> **本机（EIM 安装）注意**：`export.bat` / `activate.py --export` 会失败
+>（`idf_tools.py export` 报 "tool xxx has no installed versions"，EIM 的工具状态
+> 没写进 IDF 的索引）。只能用桌面快捷方式 `IDF_v6.1_Powershell.lnk`，
+> 它等价于 dot-source `C:\Espressif\tools\Microsoft.v6.1.PowerShell_profile.ps1`。
+>
+> **后台编译必须把输出重定向到文件**（`idf.py build > build_log.txt 2>&1`）。
+> 实测让 ninja 刷屏走后台管道，缓冲写满后进程会静默卡死十几分钟。
+> 判断是否真卡住：看 `build/` 下 `*.obj` 的修改时间是否还在推进。
+
+串口是 **COM5**（`USB\VID_303A&PID_1001`，ESP32-S3 USB-Serial-JTAG）。
+如果 `flash` 报 `port is busy`，多半是另一个 monitor / 串口助手还开着。
 
 ## 常见问题
 
@@ -399,11 +679,18 @@ idf.py -p COMx flash monitor
 | 门户页能开但点保存没反应 | 看串口是否有 `New credentials:` 日志；页面依赖 POST `/save`，用手机自带浏览器而非内置 WebView |
 | 换了地方后配网页里没有热点列表 | 旧热点不在、STA 卡在 connecting 导致无法扫描；当前版本会自动暂停重连再扫（串口有 `pause reconnect and retry`），也可点页面上的「重新扫描」或手动输入热点名 |
 | 时间显示正常/能上网，LED 却一直快闪 | 状态机卡在 `CONNECTING` 而链路其实已通（常见于重配同一个热点时 `esp_wifi_connect()` 被驱动拒绝，或配网页反复刷新打断连接）。现由 `sta_link_is_up()`（已关联 + 有 IP）自愈到 `CONNECTED`，随后外网检测升到 `INTERNET_OK` 常亮，串口有 `link recovered` 日志；重配相同凭据时还会打印 `Credentials unchanged ... keep current link`，不会打断现有连接 |
-| LCD 颜色不对/花屏/边框偏移 | 见「功能四」里的现象对照表：调 `LCD_RGB_ORDER`、`LCD_INVERT_COLOR`、`LCD_OFFSET_*`、`LCD_PIXEL_CLOCK_HZ` |
-| LCD 第一行一直显示 `NTP syncing...` | 设备没联网（看 LED 是否常亮）；SNTP 需要能访问外网 UDP 123 |
-| LCD 第二行显示 `?????` | SSID 含中文/非 ASCII 字符，当前字库只覆盖 ASCII |
+| LCD 颜色不对/花屏/边框偏移 | 见「功能四」：**本板绿蓝通道对调**，已由 `LCD_SWAP_GB` 修正；改 `LCD_RGB_ORDER` 无效。边框偏移调 `LCD_OFFSET_*`，花屏降 `LCD_PIXEL_CLOCK_HZ` |
+| 连接状态灯颜色不对 | 先用 `UI_COLOR_REF=1` 确认通道映射（见「功能四」） |
+| LCD 第二行显示 `?????` | 内容含中文/非 ASCII，当前字库只覆盖 ASCII |
 | LCD 想回到刷屏测试 | `feature_config.h` 里 `APP_LCD_COLOR_TEST` 改回 1 |
-| 反复重启 | 检查是否误开了 PSRAM 配置（`sdkconfig.defaults` 中相关项默认注释） |
+| **每次录完音就重启** | 检查 `OPUS_VERIFY_ON_RECORD` 是否为 0（见「功能九」） |
+| 完全没声音 | ①检查 `VOL_DEFAULT_DB` 是否过低 ②确认音量没有同时调数字和模拟两级（见「功能七」）③功放 IO42 是否低电平（低有效） |
+| 播放声音尖锐、速度快一倍 | 服务端下发的是单声道，设备 I2S 是立体声，漏了逐帧复制 |
+| **播报说到一半突然停了** | 等结果的超时被当成总时长超时；应为 idle 超时（见「功能十」） |
+| 播放断断续续 | 服务端是否按实时节奏下发；I2S DMA 缓冲是否够深（见「功能五」） |
+| 录音回放杂音大 | WiFi 射频耦合（不是麦克风），见「功能六」的 A/B 实测记录 |
+| 设备频繁掉线 | 接收路径把"慢"当成"断"了，检查 `recv_exact()` 的超时窗口 |
+| 反复重启 | 检查是否误开了 PSRAM 配置（`sdkconfig.defaults` 中相关项默认注释）；或某个诊断开关没关 |
 | 移植到其他板后 LED 现象相反 | 该板 LED 为高电平驱动，把 `led_status.c` 的 `LED_ACTIVE_LEVEL` 改为 1（本板为低电平点亮） |
 
 ## 许可证

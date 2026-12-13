@@ -1,7 +1,23 @@
 # 服务端开发计划 —— 语音翻译网关
 
 > 配套文档：[功能 5 音频开发计划](feature5_audio_plan.md)（设备端）
-> 状态：⏸ 待评审 · 硬件未就绪，先做服务端
+>
+> **状态更新（2026-12-13）：本计划已实现并上线。** 服务端代码在
+> [`../../geeko_server`](../../geeko_server)，实际实现与本文档有多处差异，
+> 以此处的更新说明为准：
+>
+> | 本文档写的 | 实际情况 |
+> | ---- | ---- |
+> | 翻译专用网关 | **按模式分派**的通用网关（translate / chat / 将来更多） |
+> | ASR 用硅基流动 | 默认改用 DeepSeek `/v1/tools/asr`（一把 Key 全覆盖） |
+> | TTS 用 Edge TTS + ffmpeg | 默认改用 DeepSeek `/v1/tools/tts`，直接给 PCM |
+> | 模型 `deepseek-v4-flash` | 现为 `deepseek-flash`（旧名已退役） |
+> | 无对话能力 | 已有 AI 聊天模式，按 session 保留 6 轮上下文 |
+>
+> **以 [`geeko_server/README.md`](../../geeko_server/README.md) 为准**，
+> 本文档仅保留作为架构论证与可行性的历史记录。
+>
+> 原始状态：⏸ 待评审 · 硬件未就绪，先做服务端
 
 ## 1. 可行性结论
 
