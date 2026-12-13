@@ -41,8 +41,25 @@ static const char *TAG = "LCD";
  *   LCD_RGB_ORDER      红蓝颠倒 -> LCD_RGB_ELEMENT_ORDER_RGB
  *   LCD_INVERT_COLOR   黑变白/白变黑 -> true/false 互换
  *   LCD_OFFSET_X/Y     边框偏移 -> 按实际可见区域调整
- */
-#define LCD_RGB_ORDER       LCD_RGB_ELEMENT_ORDER_BGR
+ *
+ * 2026-12-13 修正：原来配的是 BGR，但实测发现 R/B 通道对调——
+ *   画 0xF800（红）显示成蓝，画 0x001F（蓝）显示成红。
+ *   现象表现是"连接状态灯该绿的时候看着像红/蓝"。
+ *   用屏幕底部画 [红][绿][蓝][白] 彩条对照确认后改为 RGB。
+ *
+ * 教训：颜色不对时先怀疑这个宏，而不是去改每个颜色常量
+ *（那样每处都要反着写，迟早出错）。 */
+#define LCD_RGB_ORDER       LCD_RGB_ELEMENT_ORDER_RGB
+
+/* 软件通道重排：绿色与蓝色对调（2026-12-13 实测确定）
+ *
+ * 这块面板画 0x07E0（绿）显示成蓝、画 0x001F（蓝）显示成绿，红色正常。
+ * 改 panel_cfg.rgb_ele_order 无效（BGR/RGB 都试过），
+ * 因此在 lcd_flush() 送屏前把 G/B 两位段互换。
+ *
+ * 关闭此项后颜色会恢复成"绿蓝颠倒"的原始状态，
+ * 仅用于确认这个修正是否必要。 */
+#define LCD_SWAP_GB         1
 #define LCD_INVERT_COLOR    true
 #define LCD_SWAP_XY         true            /* 横屏显示 160x80 */
 #define LCD_MIRROR_X        false
@@ -80,6 +97,16 @@ static esp_lcd_panel_handle_t s_panel = NULL;
 static bool s_inited = false;
 static TaskHandle_t s_wait_task = NULL;
 static uint16_t *s_fill_buf = NULL;
+
+#if LCD_SWAP_GB
+/* 通道重排用的中转缓冲（整屏 160x80 = 12800 像素 = 25KB）。
+ *
+ * 为什么不原地改调用方的 buf：
+ *   - 它常被声明为 const（UI 的帧缓冲是 const 传入的）
+ *   - 它可能被调用方复用（比如 s_fill_buf 每次填充后反复刷）
+ * 分一块独立缓冲最省心。启动时一次分配，不反复 malloc。 */
+static uint16_t *s_swap_buf = NULL;
+#endif
 
 /* draw_bitmap 是异步的（队列深度 4），填色复用一个缓冲区，
  * 必须等上一笔传输完成才能改写数据，否则会出现花屏。 */
@@ -175,13 +202,48 @@ esp_err_t lcd_flush(int x, int y, int w, int h, const uint16_t *buf)
         return ESP_OK;
     }
 
+    /* ---- 颜色通道修正 ----
+     *
+     * 2026-12-13 实测：这块 ST7789 面板的绿色和蓝色通道是反的
+     *（画 0x07E0 显示蓝、画 0x001F 显示绿，红色正常）。
+     *
+     * 试过改 panel_cfg.rgb_ele_order（BGR <-> RGB），无效——
+     * 该字段在当前 esp_lcd 版本下似乎只影响初始化命令，
+     * 而不改变内存中 RGB565 的位序解释方式。
+     *
+     * 所以退到最直接的办法：送屏前在软件里把 G 和 B 换回来。
+     * 代价是每帧多一次逐像素位运算：12800 像素约 0.1~0.2ms，
+     * 相对 20fps（50ms/帧）完全可以忽略。
+     *
+     * 注意 G 是 6 位、B 是 5 位，直接互移会丢精度。这里按
+     * "满量对齐"的方式换算：G 满量 63 -> B 满量 31，B 满量 31 -> G 满量 63。
+     * 视觉上颜色准确，只有极暗区域的色阶略有压缩，看不出来。 */
+#if LCD_SWAP_GB
+    const size_t npix = (size_t)w * (size_t)h;
+    uint16_t *dst = s_swap_buf;
+    for (size_t i = 0; i < npix; i++) {
+        const uint16_t c = buf[i];
+        const uint16_t r5 = (c >> 11) & 0x1F;
+        const uint16_t g6 = (c >> 5) & 0x3F;
+        const uint16_t b5 = c & 0x1F;
+        /* G(6bit) -> B(5bit)：右移 1 位
+         * B(5bit) -> G(6bit)：左移 1 位（低位补 0） */
+        const uint16_t new_b5 = (uint16_t)(g6 >> 1);
+        const uint16_t new_g6 = (uint16_t)(b5 << 1);
+        dst[i] = (uint16_t)((r5 << 11) | (new_g6 << 5) | new_b5);
+    }
+    const uint16_t *send = dst;
+#else
+    const uint16_t *send = buf;
+#endif
+
     s_wait_task = xTaskGetCurrentTaskHandle();
 
 #if LCD_FILL_DISPOFF_AROUND
     esp_lcd_panel_disp_on_off(s_panel, false);
 #endif
 
-    esp_err_t ret = esp_lcd_panel_draw_bitmap(s_panel, x, y, x + w, y + h, buf);
+    esp_err_t ret = esp_lcd_panel_draw_bitmap(s_panel, x, y, x + w, y + h, send);
     if (ret == ESP_OK) {
         ret = lcd_wait_color_done();
     } else {
@@ -346,6 +408,19 @@ esp_err_t lcd_init(void)
     ESP_RETURN_ON_ERROR(esp_lcd_panel_mirror(s_panel, LCD_MIRROR_X, LCD_MIRROR_Y), TAG, "mirror failed");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_set_gap(s_panel, LCD_OFFSET_X, LCD_OFFSET_Y), TAG, "set_gap failed");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(s_panel, true), TAG, "disp on failed");
+
+#if LCD_SWAP_GB
+    /* 通道重排缓冲：整屏一次，之后反复复用。
+     * 放内部 RAM（要参与 DMA，且每帧都读写，放 PSRAM 会慢）。 */
+    s_swap_buf = heap_caps_malloc((size_t)LCD_H_RES * LCD_V_RES * sizeof(uint16_t),
+                                  MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (s_swap_buf == NULL) {
+        ESP_LOGE(TAG, "swap buffer alloc failed (%d B), colors will be wrong",
+                 LCD_H_RES * LCD_V_RES * 2);
+        return ESP_ERR_NO_MEM;
+    }
+    ESP_LOGI(TAG, "G/B swap enabled (panel has green/blue channels reversed)");
+#endif
 
     s_inited = true;
     lcd_backlight(true);

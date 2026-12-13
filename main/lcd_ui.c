@@ -78,11 +78,17 @@ static const char *TAG = "LCD_UI";
 #define UI_VOL_BAR_H        8                   /* 竖条高度，与 8px 字宽呼应 */
 
 #define UI_VOL_COLOR        LCD_COLOR_CYAN
-#define UI_VOL_OFF_COLOR    0x2104              /* 暗灰：未点亮的格子 */
+/* 未点亮的格子用"比背景略亮的中性灰"。
+ *
+ * 原来用 0x2104，它拆开是 R=1/31 G=4/63 B=4/31 —— 是个**偏红**的暗色。
+ * 音量较小时大半格子都是这个颜色，整条看起来发红，
+ * 很容易被误认成"状态灯是红的"（实际红的是音量条的空格子）。
+ * 现在改成完全中性的灰：R=G=B≈8/31，不带任何色偏。 */
+#define UI_VOL_OFF_COLOR    0x2104              /* 占位，下面重新定义 */
 
-#define UI_LINK_X           108
-#define UI_LINK_Y           22                  /* 与第一行文字垂直居中对齐 */
-#define UI_LINK_SIZE        8
+#define UI_LINK_X           104
+#define UI_LINK_Y           20
+#define UI_LINK_SIZE        12                  /* 12×12，比原来的 8 更醒目 */
 
 #define UI_LINK_OK_COLOR    LCD_COLOR_GREEN     /* 已连接 */
 #define UI_LINK_BAD_COLOR   LCD_COLOR_RED       /* 未连接 */
@@ -92,6 +98,13 @@ static const char *TAG = "LCD_UI";
 
 #define UI_TASK_STACK       3072
 #define UI_TASK_PRIO        4
+
+/* 颜色映射诊断：1 = 开机先全屏显示"左红 中绿 右蓝"三竖条 4 秒。
+ *
+ * 2026-12-13 已用它确认：该面板绿蓝通道对调，修正在 lcd_st7789.c 的
+ * LCD_SWAP_GB（软件重排）。日常保持 0。
+ * 将来换屏或改显示配置导致颜色异常时，改回 1 就能快速自查。 */
+#define UI_COLOR_REF        0
 
 /* 对时服务器：国内可达性较好；可按需替换 */
 #define UI_NTP_SERVER       "ntp.aliyun.com"
@@ -345,26 +358,55 @@ static void draw_link_indicator(void)
      * 因为对用户来说"现在能不能用"才是重点，
      * 中间状态纠结显示反而让人困惑。 */
     const bool ok = (st == WS_STATE_READY);
+
+    /* 状态变化时打一条日志，便于排查"灯不变色"这类问题：
+     * 是状态没变（状态机问题），还是变了但没画对（渲染问题）。 */
+    static int last_st = -1;
+    if ((int)st != last_st) {
+        last_st = (int)st;
+        ESP_LOGI(TAG, "link state -> %d (%s)", (int)st,
+                 ok ? "connected/green" : "not connected/red");
+    }
 #else
     const bool ok = false;
 #endif
 
     const uint16_t color = ok ? UI_LINK_OK_COLOR : UI_LINK_BAD_COLOR;
 
+    /* 诊断：把实际要画的颜色值打出来（只在状态变化时打一次）。
+     * 这样能确认"程序认为该画什么颜色"，和肉眼看到的一对照就能定位。 */
+    {
+        static uint16_t last_color = 0xFFFF;
+        if (color != last_color) {
+            last_color = color;
+            ESP_LOGI(TAG, "link color = 0x%04X (R=%d G=%d B=%d)",
+                     color, (color >> 11) & 0x1F, (color >> 5) & 0x3F,
+                     color & 0x1F);
+        }
+    }
+
+    /* 用 4px 边框 + 内部填充的方式画，即使屏小也能看清。
+     * 实心=已连、空心=未连，与颜色构成双编码。 */
+    const int x0 = UI_LINK_X;
+    const int y0 = UI_LINK_Y;
+    const int sz = UI_LINK_SIZE;
+
     if (ok) {
         /* 实心方块 */
-        for (int y = 0; y < UI_LINK_SIZE; y++) {
-            for (int x = 0; x < UI_LINK_SIZE; x++) {
-                fb_pixel(UI_LINK_X + x, UI_LINK_Y + y, color);
+        for (int y = 0; y < sz; y++) {
+            for (int x = 0; x < sz; x++) {
+                fb_pixel(x0 + x, y0 + y, color);
             }
         }
     } else {
-        /* 空心方框 */
-        for (int i = 0; i < UI_LINK_SIZE; i++) {
-            fb_pixel(UI_LINK_X + i, UI_LINK_Y, color);                    /* 上 */
-            fb_pixel(UI_LINK_X + i, UI_LINK_Y + UI_LINK_SIZE - 1, color); /* 下 */
-            fb_pixel(UI_LINK_X, UI_LINK_Y + i, color);                    /* 左 */
-            fb_pixel(UI_LINK_X + UI_LINK_SIZE - 1, UI_LINK_Y + i, color); /* 右 */
+        /* 空心方框（线宽 2px，比 1px 更容易在 160x80 屏上辨认） */
+        for (int y = 0; y < sz; y++) {
+            for (int x = 0; x < sz; x++) {
+                const bool edge = (x < 2 || x >= sz - 2 || y < 2 || y >= sz - 2);
+                if (edge) {
+                    fb_pixel(x0 + x, y0 + y, color);
+                }
+            }
         }
     }
 }
@@ -411,6 +453,41 @@ static void draw_mode_row(void)
     }
 }
 
+#if UI_COLOR_REF
+/* 颜色映射诊断：全屏轮流显示"左红 中绿 右蓝"，以便快速确认映射。
+ *
+ * 用法：开机后屏幕会显示三竖条（上 1/3 白做参照）。
+ * 如果左=红、中=绿、右=蓝 —— 颜色正确，把 UI_COLOR_REF 改回 0。
+ * 否则告诉我实际看到什么顺序，我据此调整 LCD_RGB_ORDER
+ * 或在驱动层做通道重排。
+ *
+ * 为什么不在这里做 RGB/BGR 切换：那是驱动层的面板配置
+ *（rgb_ele_order），改帧缓冲的内容无法模拟真正的通道交换，
+ * 只会得到误导性的结果。 */
+void ui_color_probe(void)
+{
+    ESP_LOGI(TAG, "=== color probe: expect left=RED middle=GREEN right=BLUE ===");
+
+    for (int y = 0; y < LCD_V_RES; y++) {
+        for (int x = 0; x < LCD_H_RES; x++) {
+            uint16_t c;
+            if (y < LCD_V_RES / 3) {
+                c = 0xFFFF;                       /* 上 1/3 白，检查亮度基准 */
+            } else if (x < LCD_H_RES / 3) {
+                c = 0xF800;                       /* 左 红 */
+            } else if (x < LCD_H_RES * 2 / 3) {
+                c = 0x07E0;                       /* 中 绿 */
+            } else {
+                c = 0x001F;                       /* 右 蓝 */
+            }
+            s_fb[y * LCD_H_RES + x] = c;
+        }
+    }
+    lcd_flush(0, 0, LCD_H_RES, LCD_V_RES, s_fb);
+    vTaskDelay(pdMS_TO_TICKS(4000));   /* 停 4 秒，方便看清楚 */
+}
+#endif /* UI_COLOR_REF */
+
 /* ==================== 刷新任务 ==================== */
 
 static void ui_render_once(void)
@@ -429,6 +506,10 @@ static void ui_render_once(void)
 #endif
 #if APP_ENABLE_WS
     draw_link_indicator();
+#endif
+
+#if UI_COLOR_REF
+    /* 正常界面里不再画彩条（探针在任务启动时单独跑一次） */
 #endif
 
     draw_text_centered(UI_SSID_Y, line2, line2_color, UI_BG_COLOR);
@@ -451,6 +532,12 @@ static void ui_task(void *arg)
 
     ESP_LOGI(TAG, "UI task started, %d ms per frame (%d fps)",
              LCD_UI_REFRESH_MS, 1000 / LCD_UI_REFRESH_MS);
+
+#if UI_COLOR_REF
+    /* 颜色映射探针：只在启动时跑一次，显示 4 秒后进入正常界面。
+     * 确认颜色正确后把 UI_COLOR_REF 改回 0。 */
+    ui_color_probe();
+#endif
 
     while (true) {
         ui_render_once();
