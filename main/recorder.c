@@ -346,12 +346,16 @@ static void do_record_stop(void)
              (esp_timer_get_time() - t_stop) / 1000);
 
 #if APP_ENABLE_OPUS && OPUS_VERIFY_ON_RECORD
-    /* Opus 编解码验证：对"最终要发送的音频"（已过噪声门和归一化）做
-     * 重采样 -> 编码 -> 打印 -> 解码 -> 比对。
+    /* !!! 危险：这是同步的编解码自检，会让 recorder 任务卡住数秒 !!!
      *
-     * 注意：这一步在 recorder 任务里同步执行，期间无法响应按键。
-     * 10 秒录音大约需要几百毫秒到 1~2 秒（打印十六进制占大头）。
-     * 验证阶段可以接受；正式产品应改成独立任务或直接去掉。 */
+     * 2026-12-13 踩过的坑：这个开关默认开着，导致"每次录完音设备重启"。
+     * 原因是这里在主流程里同步做 重采样 + Opus 编解码 + 打印十六进制，
+     * 耗时远超任务看门狗阈值，直接把设备复位。
+     *
+     * 它还与 WS 上传共用同一份录音缓冲，即使不重启结果也不可信。
+     *
+     * 只用于专门验证 Opus 功能时临时打开（单独烧一版）。
+     * 正常运行必须保持 OPUS_VERIFY_ON_RECORD=0。 */
     if (s_len_bytes >= (size_t)(AUDIO_SAMPLE_RATE / 2)) {   /* 至少 0.5 秒 */
         opus_verify_run((const int16_t *)s_buf, s_len_bytes / 2, NULL);
     } else {
