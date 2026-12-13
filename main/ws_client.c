@@ -121,9 +121,6 @@ static char s_last_asr[WS_DISP_LEN + 1] = "--";
 static char s_last_mt[WS_DISP_LEN + 1] = "--";
 static char s_last_err[32] = "";
 
-/* 上传统计 / 超时控制 */
-static int64_t  s_wait_start_us = 0;
-
 /* ==================== 音频播放 ==================== */
 
 /*
@@ -156,8 +153,10 @@ static void play_mono_pcm(const uint8_t *mono, size_t bytes)
             stereo[i * 2 + 1] = v;
         }
         if (audio_write(stereo, frames * AUDIO_FRAME_BYTES) != ESP_OK) {
+            /* 写 I2S 失败：这一帧的音频已经丢了。不 return ——
+             * 直接退出会让这一整块剩下的音频也丢掉，听起来更糟。
+             * 继续尝试后续帧，丢的那一帧听感上是一次极短的咔哒。 */
             ESP_LOGW(TAG, "i2s write failed while playing server audio");
-            return;
         }
         done += frames;
     }
@@ -736,14 +735,29 @@ static bool run_utterance(int sock, const int16_t *pcm, size_t samples)
     }
 
     s_dialog = WS_DIALOG_WAITING;
-    s_wait_start_us = now_us();
     s_utt_id = (s_utt_id + 1) & 0xFFFF;
     return true;
 }
 
-/* 等结果：一直收包直到 tts_end / err / 超时 */
+/* 等结果：一直收包直到 tts_end / err / 超时
+ *
+ * 2026-12-13 修：原来的超时是"整轮固定 15 秒"，从开始等结果算起。
+ * 聊天模式的回复本来就长（可能十几秒音频），15 秒必然到点，
+ * 一到点就 audio_spk_enable(false) 把功放关掉 ——
+ * 表现就是"AI 说到一半突然停了"。
+ *
+ * 改成 **idle 超时**：只要还在持续收到数据就不算超时，
+ * 只有连续 APP_WS_RESULT_TIMEOUT_MS 毫秒一个字节都没收到，
+ * 才判定服务端失联。
+ *
+ * 为什么这样更合理：
+ *   真正要防的是"服务端卡死/断线"，那种情况一定表现为**长期无数据**；
+ *   而"回复很长"表现为**持续有数据但总时长久**，这不该被误杀。
+ *   idle 超时同时覆盖了两种情况，且不再与回复长度挂钩。 */
 static bool wait_result(int sock)
 {
+    int64_t last_rx_us = now_us();
+
     while (s_dialog == WS_DIALOG_WAITING) {
         int r = ws_poll_frame(sock);
         if (r < 0) {
@@ -751,10 +765,15 @@ static bool wait_result(int sock)
         }
         if (r == 0) {
             vTaskDelay(pdMS_TO_TICKS(5));
+        } else {
+            /* 收到任何帧（asr/mt/tts_begin/音频/tts_end 都算）就续期 */
+            last_rx_us = now_us();
         }
-        if ((now_us() - s_wait_start_us) / 1000 > APP_WS_RESULT_TIMEOUT_MS) {
-            ESP_LOGW(TAG, "waiting for result timed out after %d ms",
-                     APP_WS_RESULT_TIMEOUT_MS);
+
+        const int64_t idle_ms = (now_us() - last_rx_us) / 1000;
+        if (idle_ms > APP_WS_RESULT_TIMEOUT_MS) {
+            ESP_LOGW(TAG, "no data for %lld ms, giving up (idle timeout)",
+                     idle_ms);
             snprintf(s_last_err, sizeof(s_last_err), "TIMEOUT");
             s_dialog = WS_DIALOG_IDLE;
             audio_spk_enable(false);
