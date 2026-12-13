@@ -22,6 +22,7 @@
 #include "esp_check.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "feature_config.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -325,6 +326,7 @@ static void do_record_stop(void)
 {
     s_state = RECORDER_IDLE;
     audio_spk_enable(false);
+    const int64_t t_stop = esp_timer_get_time();
     ESP_LOGI(TAG, "recording stop: %u bytes = %u ms",
              (unsigned)s_len_bytes,
              (unsigned)(s_len_bytes / 2 * 1000 / AUDIO_SAMPLE_RATE));
@@ -336,6 +338,12 @@ static void do_record_stop(void)
 
     /* 统计打的是"录进来什么样"，之后再做滤波外的整体处理 */
     postprocess_recording();
+
+    /* 后处理是逐采样的浮点运算，长录音可能要几十毫秒。
+     * 这段时间 recorder 任务被占住，ws 任务拿到的是处理完的数据，
+     * 用户会感觉"松手后很久才显示 SENDING"。打出来便于量化。 */
+    ESP_LOGI(TAG, "post-process took %lld ms",
+             (esp_timer_get_time() - t_stop) / 1000);
 
 #if APP_ENABLE_OPUS && OPUS_VERIFY_ON_RECORD
     /* Opus 编解码验证：对"最终要发送的音频"（已过噪声门和归一化）做
@@ -492,7 +500,7 @@ static inline float db_to_lin(float db)
  */
 static void apply_noise_gate(int16_t *p, size_t n)
 {
-#if REC_GATE_DB != 0
+#if defined(REC_GATE_DB) && (REC_GATE_DB) != 0
     /* 前瞻缓冲：上限 20ms，够覆盖包络+平滑的全部延迟还留余量 */
 #define GATE_LA_MAX   (AUDIO_SAMPLE_RATE / 1000 * 20)
     static int16_t s_delay[GATE_LA_MAX];
@@ -591,7 +599,7 @@ static void apply_noise_gate(int16_t *p, size_t n)
  * 否则一段几乎无声的录音会被放大成纯噪声。 */
 static void apply_normalize(int16_t *p, size_t n)
 {
-#if REC_NORMALIZE_DB != 0
+#if defined(REC_NORMALIZE_DB) && (REC_NORMALIZE_DB) != 0
     int32_t peak = 0;
     for (size_t i = 0; i < n; i++) {
         int32_t a = p[i] < 0 ? -(int32_t)p[i] : (int32_t)p[i];
@@ -634,8 +642,7 @@ static void apply_normalize(int16_t *p, size_t n)
 #endif
 }
 
-/* ==================== 周期性干扰分析（100ms 电平剖面） ====================
- *
+/* ==================== 周期性干扰分析（100ms 电平剖面） ============= *
  * 为什么需要：上一版用"相邻采样跳变"找丢采样，实测 pulses=none，
  * 说明缓冲里的采样是连续完整的。「哒哒」却还在，那它只能是
  * **幅度上的**周期性脉冲（射频突发、电源纹波耦合进麦克风），
@@ -968,4 +975,28 @@ uint32_t recorder_remaining_ms(void)
 bool recorder_has_data(void)
 {
     return s_len_bytes > (size_t)(AUDIO_SAMPLE_RATE / 10);
+}
+
+bool recorder_copy_pcm(int16_t *out, size_t out_capacity, size_t *out_samples)
+{
+    if (out == NULL || s_buf == NULL) {
+        return false;
+    }
+
+    /* 只在没有正在进行的录音/回放时快照：录音中途复制会拿到半段数据，
+     * 回放中途复制则没必要（要的是"上一段录音"）。 */
+    if (s_state == RECORDER_RECORDING || s_state == RECORDER_PLAYING) {
+        return false;
+    }
+
+    const size_t samples = s_len_bytes / 2;
+    if (samples == 0 || samples > out_capacity) {
+        return false;
+    }
+
+    memcpy(out, s_buf, samples * sizeof(int16_t));
+    if (out_samples != NULL) {
+        *out_samples = samples;
+    }
+    return true;
 }

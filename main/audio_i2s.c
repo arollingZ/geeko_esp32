@@ -16,6 +16,10 @@
 #include "es8388.h"
 #include "feature_config.h"
 
+#if APP_ENABLE_VOLUME_KEYS
+#include "volume.h"
+#endif
+
 static const char *TAG = "audio";
 
 /* 引脚（与 xiaozhi atk-dnesp32s3m-wifi 板一致） */
@@ -138,6 +142,25 @@ esp_err_t audio_init(void)
     ESP_RETURN_ON_ERROR(es8388_set_mic_pga(REC_ADC_PGA_DB), TAG,
                         "mic pga cfg failed");
 
+    /* 重新应用用户保存的音量。
+     *
+     * 必须放在这里而不是仅在 volume_init() 里做：es8388_config_playback()
+     * 会把 0x1A/0x1B/0x2E~0x31 硬写回 0dB（见上面的寄存器表），
+     * 等于把用户调过的音量重置成最大。所以在 codec 配好之后、
+     * I2S 时钟启动之前（I2C 唯一可靠的窗口）再写一次。
+     *
+     * 功能关闭时 volume_get_db() 返回 0（=最大），效果与原来一致。 */
+#if APP_ENABLE_VOLUME_KEYS
+    {
+        const int vol_db = volume_get_db();
+        if (es8388_set_volume_db((int8_t)vol_db) == ESP_OK) {
+            ESP_LOGI(TAG, "restored user volume: %d dB", vol_db);
+        } else {
+            ESP_LOGW(TAG, "restore volume %d dB failed", vol_db);
+        }
+    }
+#endif
+
     /* 在这里 dump：此时 I2S 时钟还没启动，I2C 稳定；等到时钟跑起来
      * 再 dump 会大量 timeout，读到的值不可信。 */
     es8388_dump_registers();
@@ -148,18 +171,28 @@ esp_err_t audio_init(void)
      * 启动时会打印一条 "switched from master to slave" 的 warning。 */
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0,
                                                             I2S_ROLE_MASTER);
-    /* DMA 缓冲：2026-11-10 从 5x240(50ms) 加到 8x320(约 106ms)。
+    /* DMA 缓冲：2026-12-13 从 8x320(106ms) 加到 16x512(341ms)。
      *
-     * 原因：录音回放里出现规律性"哒哒"声。WiFi beacon 每秒 10 次，
-     * 每次射频突发都会抢占 PSRAM/缓存，录音任务（优先级 5）拼不过
-     * WiFi（优先级 23）。原来的 50ms 缓冲撑不过一次突发，RX 就会丢采样，
-     * 在波形上留下一个台阶 —— 听起来就是一声"哒"。
-     * 加宽到 106ms 后，一次 beacon 突发最多占几十毫秒，丢不了数据。
+     * 历史：
+     *   最初 5x240(50ms) -> 2026-11-10 加到 8x320(106ms)，
+     *   解决录音时 WiFi beacon 突发导致的"哒哒"声。
+     *   2026-12-13 再加到 16x512，解决**服务器音频播放断续**。
      *
-     * 代价：播放的首包延迟从 50ms 变成约 106ms，本地回放感觉不出来；
-     * 以后做实时对话要重新权衡（那时应该走流式而不是先攒后送）。 */
-    chan_cfg.dma_desc_num  = 8;
-    chan_cfg.dma_frame_num = 320;
+     * 为什么播放需要更深的缓冲：
+     *   服务端把整段 TTS 音频一次性全速推进 TCP（它不做实时节奏控制），
+     *   设备端逐帧 audio_write。写入 20ms 需要等 DMA 腾出空位，
+     *   一旦 WiFi 短暂卡顿（几十毫秒）供给就断，而 auto_clear=true
+     *   会把"没数据"的地方填成静音，听感上就是一句话中间**顿一下**。
+     *   341ms 的缓冲能吸收 Wi-Fi 的重传/漫游短暂抖动。
+     *
+     * 代价：
+     *   - 内部 RAM 占用增加：16*512*4 = 32KB（TX）；RX 同理，共约 64KB。
+     *     本工程有 PSRAM，内部 DRAM 余量足够（分区余量 29% 说的是 flash）。
+     *   - 播放首包延迟从 106ms 变成约 341ms。对"按下说话→等结果→播报"
+     *     这个流程来说完全可接受（前面 ASR+MT+TTS 已经花了 1~2 秒）。
+     *   - 本地回放（短按）也会多等 341ms 才出声，仍属于可接受范围。 */
+    chan_cfg.dma_desc_num  = 16;
+    chan_cfg.dma_frame_num = 512;
     /* 没数据可发时自动补零：时钟一直跑，示波器好量，
      * 也不会因为来不及写而输出上一段的残留波形。 */
     chan_cfg.auto_clear    = true;

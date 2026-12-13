@@ -15,6 +15,10 @@ idf_component_register(
          "button.c"
          "resampler.c"
          "opus_pipeline.c"
+         "volume.c"
+         "mode.c"
+         "ws_protocol.c"
+         "ws_client.c"
     INCLUDE_DIRS "."
     REQUIRES esp_driver_i2c
              esp_driver_i2s
@@ -34,4 +38,6 @@ idf_component_register(
              esp_http_server
              esp_http_client
              esp_audio_codec
+             mbedtls
+             lwip
 )

@@ -286,21 +286,48 @@ esp_err_t es8388_set_volume_db(int8_t db)
         db = -96;
     }
 
-    /* 数字音量是反比编码：0x00=0dB，每 +1 约 -0.5dB，0xC0=-96dB */
+    /* 音量映射：只动数字音量（0x1A/0x1B），模拟输出固定在 0dB。
+     *
+     * 为什么不再同时调模拟输出（旧版本的做法，已废弃）：
+     *   之前是 digital=db、analog=0x1E+db 一起改，两级衰减**相乘叠加**，
+     *   实际总衰减是标称值的 1.5 倍左右（-60dB 时实际约 -90dB），
+     *   而且模拟级在 -30dB 处就到底了，再往下全靠数字硬压。
+     *   结果就是用户按几下音量键就完全没声音了 —— 这是实测踩到的坑。
+     *
+     * 现在的策略：
+     *   - 数字音量 0x1A/0x1B：反比编码，0x00=0dB，每 +1 约 -0.5dB
+     *   - 模拟输出 0x2E~0x31：固定 0x1E = 0dB（满幅）
+     *
+     * 这样标称 dB 就是设备端真实衰减，-60dB 就是 -60dB（可听见但很轻），
+     * 0dB 是满音量，档位之间线性可预期。
+     *
+     * 代价：小音量时数字量化噪声会略微上升。但 -60dB 已经是"很安静"的
+     * 程度，日常使用在 -30dB 以上，落不到有明显噪声的区间。
+     * 若以后真要做高质量小音量，再改成"模拟为主 + 数字微调"的分段映射。 */
     uint8_t vol = (uint8_t)((-db) * 2);
     ESP_RETURN_ON_ERROR(es8388_reg_write(0x1A, vol), TAG, "LDAC vol failed");
     ESP_RETURN_ON_ERROR(es8388_reg_write(0x1B, vol), TAG, "RDAC vol failed");
 
-    /* 模拟输出音量：0x00=-30dB，0x1E=0dB，0x21=+3dB（线性步进 1dB） */
-    int analog = 0x1E + db;
-    if (analog < 0x00) {
-        analog = 0x00;
+    /* 模拟输出固定在 0dB，只写一次，且只在"当前不是 0dB"时才写。
+     *
+     * 为什么要在意这几次写入：I2S 时钟运行时每次 I2C 事务都可能打断
+     * 音频输出（实测 I2S 跑起来后 I2C 会频繁 NAK）。原来每次都无脑写
+     * 这 4 个寄存器，等于每次调音量都白白多 4 次 I2C 事务，
+     * 播放中调音量就容易听出"卡一下"。
+     *
+     * 现在用一个静态标志记住是否已经设成 0dB，只在首次（或被人改过）
+     * 时写，之后调音量只做 2 次数字音量写入。 */
+    static bool s_analog_at_0db = false;
+    if (!s_analog_at_0db) {
+        /* 四路都给满，避免"某一路没开导致没声音" */
+        for (uint8_t reg = 0x2E; reg <= 0x31; reg++) {
+            ESP_RETURN_ON_ERROR(es8388_reg_write(reg, 0x1E), TAG,
+                                "R0x%02x failed", reg);
+        }
+        s_analog_at_0db = true;
     }
-    for (uint8_t reg = 0x2E; reg <= 0x31; reg++) {
-        ESP_RETURN_ON_ERROR(es8388_reg_write(reg, (uint8_t)analog), TAG,
-                            "R0x%02x failed", reg);
-    }
-    ESP_LOGI(TAG, "volume %d dB: digital=0x%02x analog=0x%02x", db, vol, analog);
+
+    ESP_LOGI(TAG, "volume %d dB: digital=0x%02x analog=0x1E(0dB)", db, vol);
     return ESP_OK;
 }
 

@@ -28,6 +28,13 @@
 #if APP_ENABLE_RECORDER
 #include "recorder.h"
 #endif
+#if APP_ENABLE_WS
+#include "ws_client.h"
+#endif
+#if APP_ENABLE_VOLUME_KEYS
+#include "volume.h"
+#endif
+#include "mode.h"
 
 static const char *TAG = "LCD_UI";
 
@@ -38,11 +45,50 @@ static const char *TAG = "LCD_UI";
 #define UI_REC_COLOR        LCD_COLOR_RED      /* 录音中：红，警示感 */
 #define UI_PLAY_COLOR       LCD_COLOR_GREEN    /* 回放中：绿 */
 #define UI_MSG_COLOR        LCD_COLOR_YELLOW   /* 无录音等提示 */
+#define UI_NET_COLOR        LCD_COLOR_MAGENTA  /* 网关状态 */
 
 #define UI_LINE_H           FONT8X16_H          /* 16px */
 #define UI_TIME_Y           18                  /* 第一行文字顶部 */
 #define UI_SSID_Y           46                  /* 第二行文字顶部 */
 #define UI_COLS             (LCD_H_RES / FONT8X16_W)   /* 每行字符数 = 20 */
+
+/*
+ * 第一行（2026-12-13 重新设计）：模式名 + 音量条 + 连接状态灯
+ *
+ * 原来这里显示时间。改成现在的布局，是因为设备定位变了：
+ * 它是"通用的声音采集/播放工具"，用户更关心"现在是什么模式、
+ * 连上没有、音量多大"，而不是几点钟。时间对这类设备没有操作价值。
+ *
+ * 连接状态用**颜色**表达（绿=已连、红=未连），这是用户明确要求的。
+ * 但纯靠颜色区分对色觉障碍不友好，所以额外用一个**填充/空心**的
+ * 方块做冗余编码：实心=已连，空心=未连。这样即使分不出红绿，
+ * 也能从形状看出状态。
+ *
+ * 水平排布（屏宽 160px，每字符 8px）：
+ *   模式名   x=0   最长 "TRANSLATE" 9 列 = 72px
+ *   音量条   x=74  6 格 × 4px + 5×1px 间隔 = 29px -> 到 103
+ *   状态灯   x=108 8×8 方块 -> 到 116
+ * 右侧余 44px 留白，不做满，看起来不挤。
+ */
+#define UI_VOL_Y            18                  /* 音量条与第一行同一行 */
+#define UI_VOL_BAR_X        74
+#define UI_VOL_BAR_SEGS     6                   /* 6 格够看出大概，省空间 */
+#define UI_VOL_BAR_SEG_W    4
+#define UI_VOL_BAR_GAP      1
+#define UI_VOL_BAR_H        8                   /* 竖条高度，与 8px 字宽呼应 */
+
+#define UI_VOL_COLOR        LCD_COLOR_CYAN
+#define UI_VOL_OFF_COLOR    0x2104              /* 暗灰：未点亮的格子 */
+
+#define UI_LINK_X           108
+#define UI_LINK_Y           22                  /* 与第一行文字垂直居中对齐 */
+#define UI_LINK_SIZE        8
+
+#define UI_LINK_OK_COLOR    LCD_COLOR_GREEN     /* 已连接 */
+#define UI_LINK_BAD_COLOR   LCD_COLOR_RED       /* 未连接 */
+
+/* 模式名颜色：白色，与状态灯的红绿区分开，避免混淆 */
+#define UI_MODE_COLOR       LCD_COLOR_WHITE
 
 #define UI_TASK_STACK       3072
 #define UI_TASK_PRIO        4
@@ -162,6 +208,83 @@ static uint32_t ceil_sec(uint32_t ms)
     return (ms + 999) / 1000;
 }
 
+#if APP_ENABLE_WS
+/*
+ * 网关信息行。返回 true 表示这一帧由网关接管显示。
+ *
+ * 显示优先级（越靠前越急迫）：
+ *   错误提示       -> 黄色，"ERR: ASR FAILED"
+ *   正在上传/等待  -> 品红，"SENDING..." / "THINKING..."
+ *   已出识别结果   -> 青色，优先显示译文，没有则原文
+ *   其他           -> 交回给 SSID 显示（返回 false）
+ *
+ * 注意屏幕字体只有 ASCII，中文会显示成 '?' —— 等做中文点阵才能解决。
+ */
+static bool build_ws_line(char *out, size_t out_sz, uint16_t *color)
+{
+    const char *err = ws_client_last_error();
+    if (err != NULL) {
+        snprintf(out, out_sz, "ERR:%s", err);
+        *color = UI_MSG_COLOR;
+        return true;
+    }
+
+    switch (ws_client_dialog()) {
+    case WS_DIALOG_PENDING:
+        /* 刚松手，录音任务还在收尾（噪声门/归一化是逐采样浮点运算）。
+         * 这时就显示 SENDING，让用户感觉"立刻有反应"，
+         * 而不是盯着静止的 REC 秒数发呆。 */
+        snprintf(out, out_sz, "SENDING...");
+        *color = UI_NET_COLOR;
+        return true;
+    case WS_DIALOG_UPLOADING:
+        snprintf(out, out_sz, "SENDING...");
+        *color = UI_NET_COLOR;
+        return true;
+    case WS_DIALOG_WAITING:
+        snprintf(out, out_sz, "THINKING...");
+        *color = UI_NET_COLOR;
+        return true;
+    case WS_DIALOG_IDLE:
+    default:
+        break;
+    }
+
+    /* 空闲但已有结果：显示译文（没有译文时退回原文） */
+    const char *mt = ws_client_last_mt();
+    const char *asr = ws_client_last_asr();
+    if (mt != NULL && strcmp(mt, "--") != 0) {
+        snprintf(out, out_sz, "%s", mt);
+        *color = UI_SSID_COLOR;
+        return true;
+    }
+    if (asr != NULL && strcmp(asr, "--") != 0) {
+        snprintf(out, out_sz, "%s", asr);
+        *color = UI_SSID_COLOR;
+        return true;
+    }
+
+    /* 还没有任何结果：顺便显示连接状态，方便不接串口时也能看出问题 */
+    switch (ws_client_state()) {
+    case WS_STATE_READY:
+        return false;    /* 一切正常 -> 显示 SSID */
+    case WS_STATE_WAIT_WIFI:
+        snprintf(out, out_sz, "GW: no wifi");
+        break;
+    case WS_STATE_CONNECTING:
+        snprintf(out, out_sz, "GW: connecting");
+        break;
+    case WS_STATE_ERROR:
+        snprintf(out, out_sz, "GW: offline");
+        break;
+    default:
+        return false;
+    }
+    *color = UI_NET_COLOR;
+    return true;
+}
+#endif /* APP_ENABLE_WS */
+
 /*
  * 第二行最终内容 + 颜色。
  *   空闲   -> WiFi 名称（青）
@@ -198,23 +321,116 @@ static void build_status_line(char *out, size_t out_sz, uint16_t *color)
         break;
     }
 #endif
+
+#if APP_ENABLE_WS
+    /* 网关在忙或刚出结果时优先显示网关信息 —— 这是用户此刻最关心的 */
+    if (build_ws_line(out, out_sz, color)) {
+        return;
+    }
+#endif
+
     build_ssid_line(out, out_sz);
     *color = UI_SSID_COLOR;
+}
+
+/* ==================== 第一行：模式 + 音量 + 连接状态 ==================== */
+
+/* 连接状态灯。实心=已连，空心=未连，颜色再区分一次（绿/红）。
+ * 双编码：颜色 + 形状，色觉障碍用户也能分辨。 */
+static void draw_link_indicator(void)
+{
+#if APP_ENABLE_WS
+    const ws_state_t st = ws_client_state();
+    /* 只有 READY 才算"已连接"。连接中/等 WiFi/错误都算未连接，
+     * 因为对用户来说"现在能不能用"才是重点，
+     * 中间状态纠结显示反而让人困惑。 */
+    const bool ok = (st == WS_STATE_READY);
+#else
+    const bool ok = false;
+#endif
+
+    const uint16_t color = ok ? UI_LINK_OK_COLOR : UI_LINK_BAD_COLOR;
+
+    if (ok) {
+        /* 实心方块 */
+        for (int y = 0; y < UI_LINK_SIZE; y++) {
+            for (int x = 0; x < UI_LINK_SIZE; x++) {
+                fb_pixel(UI_LINK_X + x, UI_LINK_Y + y, color);
+            }
+        }
+    } else {
+        /* 空心方框 */
+        for (int i = 0; i < UI_LINK_SIZE; i++) {
+            fb_pixel(UI_LINK_X + i, UI_LINK_Y, color);                    /* 上 */
+            fb_pixel(UI_LINK_X + i, UI_LINK_Y + UI_LINK_SIZE - 1, color); /* 下 */
+            fb_pixel(UI_LINK_X, UI_LINK_Y + i, color);                    /* 左 */
+            fb_pixel(UI_LINK_X + UI_LINK_SIZE - 1, UI_LINK_Y + i, color); /* 右 */
+        }
+    }
+}
+
+/* 音量条（第一行右侧）。6 格竖条，不用百分比数字——第一行空间紧，
+ * 条形图一眼够用；需要精确值的情况很少。 */
+static void draw_volume_bar(void)
+{
+#if APP_ENABLE_VOLUME_KEYS
+    const int db   = volume_get_db();
+    const int span = VOL_MAX_DB - VOL_MIN_DB;
+
+    int lit = 0;
+    if (span > 0) {
+        lit = ((db - VOL_MIN_DB) * UI_VOL_BAR_SEGS + span - 1) / span;
+    }
+    if (lit < 0) lit = 0;
+    if (lit > UI_VOL_BAR_SEGS) lit = UI_VOL_BAR_SEGS;
+
+    for (int i = 0; i < UI_VOL_BAR_SEGS; i++) {
+        const int x = UI_VOL_BAR_X + i * (UI_VOL_BAR_SEG_W + UI_VOL_BAR_GAP);
+        const uint16_t color = (i < lit) ? UI_VOL_COLOR : UI_VOL_OFF_COLOR;
+        for (int dy = 0; dy < UI_VOL_BAR_H; dy++) {
+            for (int dx = 0; dx < UI_VOL_BAR_SEG_W; dx++) {
+                fb_pixel(x + dx, UI_VOL_Y + dy, color);
+            }
+        }
+    }
+#endif
+}
+
+/* 第一行：模式名（左对齐，固定从 x=0 开始）。
+ *
+ * 为什么左对齐而不是居中：音量条和状态灯的位置是固定的，
+ * 模式名居中会让整行随模式名长度左右浮动，看起来不稳。
+ * 左对齐后"模式名固定从左边长出来"，视觉基线稳定。 */
+static void draw_mode_row(void)
+{
+    const char *label = ws_mode_label(mode_get());
+    int x = 0;
+    for (const char *c = label; *c != '\0' && x + FONT8X16_W <= UI_VOL_BAR_X - 4; c++) {
+        draw_char(x, UI_TIME_Y, *c, UI_MODE_COLOR, UI_BG_COLOR);
+        x += FONT8X16_W;
+    }
 }
 
 /* ==================== 刷新任务 ==================== */
 
 static void ui_render_once(void)
 {
-    char line1[32];
     char line2[40];
     uint16_t line2_color = UI_SSID_COLOR;
 
-    build_time_line(line1, sizeof(line1));
     build_status_line(line2, sizeof(line2), &line2_color);
 
     fb_fill(UI_BG_COLOR);
-    draw_text_centered(UI_TIME_Y, line1, UI_TIME_COLOR, UI_BG_COLOR);
+
+    /* 第一行：模式 + 音量 + 连接状态（2026-12-13 取代原来的时间） */
+    draw_mode_row();
+#if APP_ENABLE_VOLUME_KEYS
+    draw_volume_bar();
+#endif
+#if APP_ENABLE_WS
+    draw_link_indicator();
+#endif
+
     draw_text_centered(UI_SSID_Y, line2, line2_color, UI_BG_COLOR);
 
     /* 整帧一次 DMA 送到屏幕，20fps 下写入窗口约 3.4ms */

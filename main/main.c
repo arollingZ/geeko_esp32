@@ -69,6 +69,16 @@
 #include "button.h"
 #endif
 
+#if APP_ENABLE_VOLUME_KEYS
+#include "volume.h"
+#endif
+
+#include "mode.h"
+
+#if APP_ENABLE_WS
+#include "ws_client.h"
+#endif
+
 static const char *TAG = "APP";
 
 #define MAIN_LOOP_PERIOD_MS     1000  /* 主循环周期 */
@@ -77,18 +87,39 @@ static const char *TAG = "APP";
 #if APP_ENABLE_BUTTON && APP_ENABLE_RECORDER
 /* 按键事件 -> 录音/回放。
  * 注意：本回调在按键任务里执行，只能做非阻塞操作。
- * recorder_* 都是"投递命令后立即返回"，符合要求。 */
+ * recorder_* / ws_client_* 都是"投递命令后立即返回"，符合要求。
+ *
+ * 网关开启时长按的语义变了（见 feature_config.h 功能 9 的说明）：
+ *   长按按住 -> 开始本地录音（缓冲就绪）
+ *   长按松开 -> 停止录音，并把这段 PCM 上传给服务端翻译
+ *   短按     -> 仍走本地回放上一段录音，便于不联网时自检
+ */
 static void on_button_event(button_event_t evt)
 {
     switch (evt) {
     case BUTTON_EVT_LONG_START:   /* 按住满 300ms：开始录音 */
         recorder_record_start();
+#if APP_ENABLE_WS
+        ws_client_upload_start();
+#endif
         break;
     case BUTTON_EVT_LONG_END:     /* 松开：停止录音 */
         recorder_record_stop();
+#if APP_ENABLE_WS
+        /* 录音已经在上面停下，缓冲里就是这一整段，交给网关上传 */
+        ws_client_upload_stop();
+#endif
         break;
-    case BUTTON_EVT_SHORT_PRESS:  /* 短按：回放 */
-        recorder_play_start();
+    case BUTTON_EVT_SHORT_PRESS:  /* 短按：切换工作模式 */
+        /* 2026-12-13：原来是本地回放上一段录音，现在设备定位是
+         * 通用"采集 + 播放"工具，回放意义不大，短按改用来切模式。
+         * 模式切换后 UI 会立刻反映（50ms 一帧），
+         * 下一次长按录音就按新模式发 utt_start。 */
+        {
+            ws_mode_t m = mode_next();
+            ESP_LOGI(TAG, "mode switched to %s (%s)",
+                     ws_mode_label(m), ws_mode_name(m));
+        }
         break;
     }
 }
@@ -101,12 +132,13 @@ void app_main(void)
     ESP_LOGI(TAG, " ESP-IDF %s", esp_get_idf_version());
     ESP_LOGI(TAG, " features: TF_CARD=%d WIFI=%d LED=%d LCD=%d I2C_SCAN=%d "
              "CODEC_REGS=%d AUDIO=%d/BEEP=%d RECORDER=%d BUTTON=%d "
-             "OPUS=%d/VERIFY=%d",
+             "OPUS=%d/VERIFY=%d WS=%d VOL=%d",
              APP_ENABLE_TF_CARD, APP_ENABLE_WIFI, APP_ENABLE_LED, APP_ENABLE_LCD,
              APP_ENABLE_I2C_SCAN, APP_ENABLE_CODEC_REGS,
              APP_ENABLE_AUDIO_TEST, APP_AUDIO_BEEP,
              APP_ENABLE_RECORDER, APP_ENABLE_BUTTON,
-             APP_ENABLE_OPUS, OPUS_VERIFY_ON_RECORD);
+             APP_ENABLE_OPUS, OPUS_VERIFY_ON_RECORD,
+             APP_ENABLE_WS, APP_ENABLE_VOLUME_KEYS);
     ESP_LOGI(TAG, "==================================================");
 
 #if APP_ENABLE_WIFI
@@ -173,6 +205,36 @@ void app_main(void)
     ESP_LOGI(TAG, " feature 9: opus selftest starting");
     if (opus_verify_selftest() != ESP_OK) {
         ESP_LOGW(TAG, " opus selftest reported failures (see above)");
+    }
+#endif
+
+#if APP_ENABLE_VOLUME_KEYS
+    /* 功能 11：音量按键（VOL_UP1=IO48 / VOL_DN1=IO47）。
+     * 内部会从 NVS 恢复上次音量并启动独立的扫描任务。 */
+    {
+        esp_err_t vol_err = volume_init();
+        if (vol_err == ESP_OK) {
+            ESP_LOGI(TAG, " feature 11: volume keys ready, current %d dB",
+                     volume_get_db());
+        } else {
+            ESP_LOGW(TAG, " feature 11: volume keys init failed (%s)",
+                     esp_err_to_name(vol_err));
+        }
+    }
+#endif
+
+#if APP_ENABLE_WS
+    /* 功能 10：语音网关客户端。内部任务会自己等 WiFi 就绪、
+     * 失败按退避重连，这里只需要把任务拉起来。 */
+    {
+        esp_err_t ws_err = ws_client_init();
+        if (ws_err == ESP_OK) {
+            ESP_LOGI(TAG, " feature 10: gateway client started -> %s",
+                     ws_client_url());
+        } else {
+            ESP_LOGW(TAG, " feature 10: gateway client init failed (%s)",
+                     esp_err_to_name(ws_err));
+        }
     }
 #endif
 

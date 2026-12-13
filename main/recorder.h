@@ -59,6 +59,17 @@ uint32_t recorder_remaining_ms(void);
 
 bool recorder_has_data(void);
 
+/*
+ * 把最近一段录音（单声道 16bit）复制出去，供上传服务端用。
+ *
+ * 返回 true 表示复制成功，*out_samples 为样本数；
+ * 没有录音、或 out 装不下时返回 false（不截断，宁可失败也不上传半段）。
+ *
+ * 复制期间不阻塞录音任务：读的是已经录好的那块缓冲，
+ * 调用方拿到的是快照，之后录音继续写也不会影响它。
+ */
+bool recorder_copy_pcm(int16_t *out, size_t out_capacity, size_t *out_samples);
+
 #ifdef __cplusplus
 }
 #endif

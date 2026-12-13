@@ -106,6 +106,44 @@
 #define APP_ENABLE_BUTTON     1
 #define BTN_LONG_PRESS_MS     300    /* 超过此时长判为长按（录音） */
 
+/* ---------------- 音量按键（2026-12-12 加入） ----------------
+ *
+ * 板上有三个按键：BOOT(IO0) 说话、VOL_UP1(IO48) 加音量、VOL_DN1(IO47) 减音量。
+ * 音量键的语义与 BOOT 不同，是"按下即响应，按住连续调节"：
+ *   按下一次   -> 跳一档
+ *   按住不放   -> 每 VOL_REPEAT_MS 继续跳（方便快速调到底）
+ *
+ * 音量的持久化：写进 NVS，掉电后仍然记得上次的档位。
+ *
+ * 音量范围 -60~0 dB（0 = 最大）。留 60dB 的下限是因为再往下基本听不见，
+ * 而且 ES8388 数字音量在 -96dB 附近会出现明显的量化噪声。
+ */
+#define APP_ENABLE_VOLUME_KEYS  1
+/* 用纯数字而不是 GPIO_NUM_x：本文件只放宏、不包含驱动头文件，
+ * 引入 driver/gpio.h 会让所有包含本文件的编译单元都多一层依赖。 */
+#define VOL_UP_GPIO             48            /* VOL_UP1 */
+#define VOL_DN_GPIO             47            /* VOL_DN1 */
+
+/* 每档 3dB。这个步长的依据：
+ *   3dB 是听感上"明显但不突兀"的一档（功率减半），人耳能分辨，
+ *   连续按也不会显得跨度太大。原来用 6dB，-60~0 只有 10 档，
+ *   一档是从"很响"直接掉到"有点轻"，调不准。
+ *   3dB 时 20 档覆盖整个范围，既够细又不会按太多下。 */
+#define VOL_STEP_DB             3
+#define VOL_MAX_DB              0
+#define VOL_MIN_DB              (-60)
+
+/* 首次开机（NVS 里没有记录）时的默认音量。
+ * 用 -18dB 而不是最大：满音量在小房间里很吵，调试时也容易削顶。
+ * 用户按 + 键就能往上调，不会误以为设备坏了。 */
+#define VOL_DEFAULT_DB          (-18)
+
+/* 低于这个值就认为 NVS 里存的是脏数据（旧版音量映射 bug 的产物），
+ * 开机时重置成 VOL_DEFAULT_DB。详见 volume.c 里的说明。 */
+#define VOL_MIN_AUDIBLE_DB      (-40)
+#define VOL_REPEAT_MS           200           /* 按住后的连续调节间隔 */
+#define VOL_REPEAT_DELAY_MS     500           /* 按住多久后开始连续调节 */
+
 /* 单段录音上限（秒），仅 PSRAM 可用时按此值 */
 #define REC_MAX_SECONDS       60
 
@@ -264,3 +302,49 @@
 #define OPUS_PRINT_PACKETS        6
 #define OPUS_VERIFY_MAX_SECONDS   10
 #define OPUS_PLAY_DECODED         0
+/* ---------------- 功能 10：语音翻译网关（WebSocket 客户端） ----------------
+ *
+ * 把设备接到 geeko_server：长按说话 → PCM 上传 → 服务端识别/翻译/合成
+ * → 回文本上屏 + 回音频播放。
+ *
+ * 与本地录音回放的冲突处理（重要）：
+ *   两者都用同一对 I2S 通道，不可能同时工作。开关打开后：
+ *     长按 -> 上传给服务端（服务端回音频自动播放）
+ *     短按 -> 本地回放上一段本地录音（仍可用于不联网时自检）
+ *   即长按的行为由"是否联网"决定，见 APP_WS_USE_FOR_LONG_PRESS。
+ *
+ * 服务端地址：写公网/局域网 IP，不要写 localhost（那是设备自己）。
+ * 端口与 geeko_server 的 PORT 一致（默认 8000），路径固定 /ws。
+ *
+ * 2026-12-12 起改用阿里云公网服务器：112.74.109.228:8000
+ * （实测 /health 与 WebSocket 握手、全链路均通过）。
+ * 想切回本机那台电脑时改回 "192.168.5.13"。
+ *
+ * 填 IP 不会走 DNS，开机即可连；填域名才会触发 getaddrinfo。
+ */
+#define APP_ENABLE_WS            1
+#define APP_WS_HOST              "112.74.109.228"
+#define APP_WS_PORT              8000
+#define APP_WS_PATH              "/ws"
+#define APP_WS_DEVICE_ID         "esp32-geeko"
+
+/* 翻译方向。from=auto 让服务端按 ASR 判定，最省事 */
+#define APP_WS_LANG_FROM         "auto"
+#define APP_WS_LANG_TO           "en"
+
+/* 音色留空表示用服务端默认（TTS_VOICE） */
+#define APP_WS_VOICE             ""
+
+/* 单次上传上限（秒）。服务端 max_utterance_s 默认 30，
+ * 这里留余量，避免触发服务端的 too_long。 */
+#define APP_WS_MAX_UPLOAD_S      20
+
+/* 重连退避（毫秒），按顺序循环 */
+#define APP_WS_RETRY_MS_1        3000
+#define APP_WS_RETRY_MS_2        5000
+#define APP_WS_RETRY_MS_3        10000
+#define APP_WS_RETRY_MS_4        30000
+
+/* 等待服务端结果的最长时间（毫秒），超时显示 TIMEOUT 并回空闲。
+ * 正常 mock 模式全链路约 2s，真实供应商留到 15s。 */
+#define APP_WS_RESULT_TIMEOUT_MS 15000
